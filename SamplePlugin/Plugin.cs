@@ -7,12 +7,9 @@ using Dalamud.IoC;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Lumina.Excel.Sheets;
-using Serilog;
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Numerics;
-using static FFXIVClientStructs.FFXIV.Client.Game.FashionCheckManager.Delegates;
 
 namespace BodyCount;
 
@@ -27,95 +24,81 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
     [PluginService] internal static IFramework Framework { get; private set; } = null!;
     [PluginService] internal static IObjectTable ObjectTable { get; private set; } = null!;
-
-
+    [PluginService] internal static IChatGui ChatGui { get; private set; } = null!;
 
     internal static EncounterDatabase Database { get; private set; } = null!;
-    private readonly HashSet<ulong> _currentlyNearbyIds = new();
-
-    public HashSet<ulong> NearbyPlayerIds { get; } = new();
 
     private readonly Dictionary<ulong, PlayerTrackState> _playerStates = new();
+    public HashSet<ulong> NearbyPlayerIds { get; } = new();
 
-    private const string CommandName = "/pmycommand";
+    private const string CommandName = "/bodycount";
 
     public Configuration Configuration { get; init; }
 
-    public readonly WindowSystem WindowSystem = new("SamplePlugin");
+    public readonly WindowSystem WindowSystem = new("BodyCount");
     private ConfigWindow ConfigWindow { get; init; }
     private MainWindow MainWindow { get; init; }
+    private PlayerHistoryWindow PlayerHistoryWindow { get; init; }
 
     private DateTime _lastTick = DateTime.MinValue;
-
-    
-
-    private static readonly TimeSpan ZoneSwitchCooldown = TimeSpan.FromMinutes(10);
-    private static readonly TimeSpan SameZoneCooldown = TimeSpan.FromHours(1);
 
     public Plugin()
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-
-       
+        Database = new EncounterDatabase();
 
         ConfigWindow = new ConfigWindow(this);
         MainWindow = new MainWindow(this);
+        PlayerHistoryWindow = new PlayerHistoryWindow(this);
 
         WindowSystem.AddWindow(ConfigWindow);
         WindowSystem.AddWindow(MainWindow);
+        WindowSystem.AddWindow(PlayerHistoryWindow);
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "A useful message to display in /xlhelp"
+            HelpMessage = "Open the BodyCount encounter tracker window."
         });
 
-        // Tell the UI system that we want our windows to be drawn through the window system
         PluginInterface.UiBuilder.Draw += WindowSystem.Draw;
-
-        // This adds a button to the plugin installer entry of this plugin which allows
-        // toggling the display status of the configuration ui
         PluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUi;
-
-        // Adds another button doing the same but for the main ui of the plugin
         PluginInterface.UiBuilder.OpenMainUi += ToggleMainUi;
 
-        // Add a simple message to the log with level set to information
-        // Use /xllog to open the log window in-game
-        // Example Output: 00:57:54.959 | INF | [SamplePlugin] ===A cool log message from Sample Plugin===
-        Log.Information($"===A cool log message from {PluginInterface.Manifest.Name}===");
-
-        Database = new EncounterDatabase();
-
         Framework.Update += OnUpdate;
-
     }
 
-    public void OnUpdate(IFramework framework)  
-    {   
-        
-        if(DateTime.Now - _lastTick > TimeSpan.FromMilliseconds(1000))
-        {
-            _lastTick = DateTime.Now;
-            CheckForPlayers();
-        }
+    public void OpenPlayerHistory(ulong playerId, string name, string homeWorld)
+    {
+        PlayerHistoryWindow.OpenForPlayer(playerId, name, homeWorld);
+    }
 
+    public void OnUpdate(IFramework framework)
+    {
+        if (!Configuration.TrackingEnabled)
+            return;
+
+        if ((DateTime.UtcNow - _lastTick).TotalMilliseconds < Configuration.CooldownPlayerCheckMs)
+            return;
+
+        _lastTick = DateTime.UtcNow;
+        CheckForPlayers();
     }
 
     public void CheckForPlayers()
     {
-        var localPlayer = Plugin.ObjectTable.LocalPlayer;
+        var localPlayer = ObjectTable.LocalPlayer;
         if (localPlayer == null)
             return;
 
         var myPos = localPlayer.Position;
         var now = DateTime.UtcNow;
-        var territoryId = Plugin.ClientState.TerritoryType;
+        var territoryId = ClientState.TerritoryType;
 
         var inRangeThisTick = new HashSet<ulong>();
         var newEncounters = new List<PlayerEncounter>();
         int visibleCount = 0;
 
-        foreach (var obj in Plugin.ObjectTable)
+        foreach (var obj in ObjectTable)
         {
             var encounter = FetchPlayer(obj, myPos, territoryId, localPlayer.EntityId);
             if (encounter == null)
@@ -135,10 +118,10 @@ public sealed class Plugin : IDalamudPlugin
 
             if (CheckValidity(e))
                 newEncounters.Add(e);
-
-            NearbyPlayerIds.Clear();
-            NearbyPlayerIds.UnionWith(inRangeThisTick);
         }
+
+        NearbyPlayerIds.Clear();
+        NearbyPlayerIds.UnionWith(inRangeThisTick);
 
         int departedCount = 0;
         foreach (var (playerId, state) in _playerStates)
@@ -153,9 +136,35 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         if (newEncounters.Count > 0)
+        {
             Database.InsertEncounters(newEncounters);
+            HandleEncounterAlerts(newEncounters);
+            if (PlayerHistoryWindow.IsOpen)
+                PlayerHistoryWindow.Reload();
+        }
 
         Log.Information($"=== TICK [Zone {territoryId}] Visible: {visibleCount} | InRange: {inRangeThisTick.Count} | Left: {departedCount} | Logged: {newEncounters.Count} ===");
+    }
+
+    private void HandleEncounterAlerts(List<PlayerEncounter> logged)
+    {
+        if (!Configuration.NotifyOnFavoriteNearby && !Configuration.NotifyOnRepeatEncounter)
+            return;
+
+        foreach (var e in logged)
+        {
+            var (isFav, note, count) = Database.GetPlayerMetaAndCount(e.PlayerId, e.Name, e.HomeWorld);
+
+            if (Configuration.NotifyOnFavoriteNearby && isFav)
+            {
+                string noteSuffix = string.IsNullOrWhiteSpace(note) ? string.Empty : $" ({note})";
+                ChatGui.Print($"[BodyCount] ★ Starred player nearby: {e.Name}@{e.HomeWorld} — Encounter #{count}{noteSuffix}");
+            }
+            else if (Configuration.NotifyOnRepeatEncounter && count >= Configuration.RepeatThresholdForAlert)
+            {
+                ChatGui.Print($"[BodyCount] Repeat encounter: {e.Name}@{e.HomeWorld} — Encounter #{count}");
+            }
+        }
     }
 
     private PlayerEncounter? FetchPlayer(IGameObject obj, Vector3 myPos, uint territoryId, uint localEntityId)
@@ -180,6 +189,9 @@ public sealed class Plugin : IDalamudPlugin
         var now = encounter.TimestampUtc;
         var who = $"{encounter.Name}@{encounter.HomeWorld}".PadRight(32);
         var prefix = $"[{encounter.PlayerId}] {who} | {encounter.Distance,5:F1}m";
+
+        var zoneCooldown = TimeSpan.FromMinutes(Configuration.ZoneSwitchCooldownMinutes);
+        var sameZoneCooldown = TimeSpan.FromMinutes(Configuration.SameZoneCooldownMinutes);
 
         if (!_playerStates.TryGetValue(encounter.PlayerId, out var state))
         {
@@ -209,33 +221,35 @@ public sealed class Plugin : IDalamudPlugin
 
         bool separated10Min = wasGone
                               && state.LeftAtUtc.HasValue
-                              && awayDuration >= ZoneSwitchCooldown
-                              && sinceLastLog >= ZoneSwitchCooldown;
+                              && awayDuration >= zoneCooldown
+                              && sinceLastLog >= zoneCooldown;
 
-        bool passed1Hour = sinceLastLog >= SameZoneCooldown;
+        bool passedSameZone = sinceLastLog >= sameZoneCooldown;
 
         state.WasPresentLastTick = true;
         state.LeftAtUtc = null;
 
-        if (separated10Min || passed1Hour)
+        if (separated10Min || passedSameZone)
         {
             state.LastLoggedUtc = now;
-            string reason = separated10Min ? $"Returned after {awayDuration.TotalMinutes:F0}m" : "1h cooldown passed";
+            string reason = separated10Min
+                ? $"Returned after {awayDuration.TotalMinutes:F0}m"
+                : $"{Configuration.SameZoneCooldownMinutes}m cooldown passed";
             Log.Information($"{prefix} | VALID   | {reason} ({encounter.ClassJob})");
             return true;
         }
 
-        var remaining = (SameZoneCooldown - sinceLastLog).TotalMinutes;
+        var remaining = (sameZoneCooldown - sinceLastLog).TotalMinutes;
         string skipReason = wasGone
-            ? $"Short return ({awayDuration.TotalMinutes:F1}m < 10m), {remaining:F0}m left"
+            ? $"Short return ({awayDuration.TotalMinutes:F1}m < {Configuration.ZoneSwitchCooldownMinutes}m), {remaining:F0}m left"
             : $"On cooldown ({remaining:F0}m left)";
 
         Log.Debug($"{prefix} | INVALID | {skipReason}");
         return false;
     }
+
     public void Dispose()
     {
-        // Unregister all actions to not leak anything during disposal of plugin
         Database?.Dispose();
         PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
@@ -246,17 +260,16 @@ public sealed class Plugin : IDalamudPlugin
 
         ConfigWindow.Dispose();
         MainWindow.Dispose();
+        PlayerHistoryWindow.Dispose();
 
         CommandManager.RemoveHandler(CommandName);
-
     }
 
     private void OnCommand(string command, string args)
     {
-        // In response to the slash command, toggle the display status of our main ui
         MainWindow.Toggle();
     }
-    
+
     public void ToggleConfigUi() => ConfigWindow.Toggle();
     public void ToggleMainUi() => MainWindow.Toggle();
 }

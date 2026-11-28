@@ -18,7 +18,10 @@ public class MainWindow : Window, IDisposable
 
     private List<PlayerLeaderboardRow> _cachedLeaderboard = new();
     private List<EncounterFeedRow> _cachedFeed = new();
-    private (int Total, int Unique, int Today) _stats;
+    private (int Total, int Unique, int Today, int RepeatPlayers) _stats;
+    private (List<CategoryStatRow> TopZones, List<CategoryStatRow> TopWorlds, List<CategoryStatRow> TopJobs, int[] HourlyBuckets) _analytics
+        = (new(), new(), new(), new int[24]);
+
     private DateTime _lastRefreshUtc = DateTime.MinValue;
     private readonly Dictionary<uint, string> _zoneNameCache = new();
 
@@ -29,14 +32,14 @@ public class MainWindow : Window, IDisposable
     private int _minEncounters = 1;
     private int _timeFilterIdx = 0;
     private bool _onlyNearbyNow = false;
-
-    private PlayerLeaderboardRow? _inspectedPlayer;
-    private List<EncounterFeedRow> _inspectedHistory = new();
+    private bool _onlyFavorites = false;
+    private bool _onlyWithNotes = false;
     private string _statusBanner = string.Empty;
 
     private static readonly string[] TimeFilterLabels =
     {
         "All Time",
+        "Last 1 Hour",
         "Last 24 Hours",
         "Last 7 Days",
         "Last 30 Days"
@@ -47,7 +50,7 @@ public class MainWindow : Window, IDisposable
     {
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(780, 480),
+            MinimumSize = new Vector2(840, 520),
             MaximumSize = new Vector2(float.MaxValue, float.MaxValue)
         };
 
@@ -58,13 +61,15 @@ public class MainWindow : Window, IDisposable
 
     private void RefreshData(bool force = false)
     {
-        if (!force && (DateTime.UtcNow - _lastRefreshUtc).TotalSeconds < 3.0)
+        float interval = Math.Max(0.5f, plugin.Configuration.UiRefreshIntervalSeconds);
+        if (!force && (DateTime.UtcNow - _lastRefreshUtc).TotalSeconds < interval)
             return;
 
         _lastRefreshUtc = DateTime.UtcNow;
         _stats = Plugin.Database.GetGlobalStats();
         _cachedLeaderboard = Plugin.Database.GetAllPlayerSummaries();
         _cachedFeed = Plugin.Database.GetRecentEncounters(1000);
+        _analytics = Plugin.Database.GetAnalytics();
     }
 
     private string GetZoneName(uint territoryId)
@@ -110,24 +115,43 @@ public class MainWindow : Window, IDisposable
                 if (tab.Success)
                     DrawRecentFeedTab();
             }
-        }
 
-        DrawInspectorPopup();
+            using (var tab = ImRaii.TabItem("Analytics & Insights"))
+            {
+                if (tab.Success)
+                    DrawAnalyticsTab();
+            }
+        }
     }
 
     private void DrawTopBar()
     {
-        ImGui.TextColored(new Vector4(0.45f, 0.85f, 1.0f, 1.0f), $"Unique Players: {_stats.Unique:N0}");
-        ImGui.SameLine(0, 20 * ImGuiHelpers.GlobalScale);
-        ImGui.TextColored(new Vector4(0.55f, 1.0f, 0.65f, 1.0f), $"Total Encounters: {_stats.Total:N0}");
-        ImGui.SameLine(0, 20 * ImGuiHelpers.GlobalScale);
-        ImGui.TextColored(new Vector4(1.0f, 0.85f, 0.45f, 1.0f), $"Today: {_stats.Today:N0}");
-        ImGui.SameLine(0, 20 * ImGuiHelpers.GlobalScale);
-        ImGui.TextDisabled($"Nearby Now: {plugin.NearbyPlayerIds.Count}");
+        float repeatPct = _stats.Unique > 0 ? (_stats.RepeatPlayers * 100f / _stats.Unique) : 0f;
 
-        float rightButtonsWidth = 235 * ImGuiHelpers.GlobalScale;
+        ImGui.TextColored(new Vector4(0.45f, 0.85f, 1.0f, 1.0f), $"Unique: {_stats.Unique:N0}");
+        ImGui.SameLine(0, 16 * ImGuiHelpers.GlobalScale);
+        ImGui.TextColored(new Vector4(0.55f, 1.0f, 0.65f, 1.0f), $"Total: {_stats.Total:N0}");
+        ImGui.SameLine(0, 16 * ImGuiHelpers.GlobalScale);
+        ImGui.TextColored(new Vector4(1.0f, 0.85f, 0.45f, 1.0f), $"Today: {_stats.Today:N0}");
+        ImGui.SameLine(0, 16 * ImGuiHelpers.GlobalScale);
+        ImGui.TextColored(new Vector4(0.85f, 0.65f, 1.0f, 1.0f), $"Repeats: {_stats.RepeatPlayers:N0} ({repeatPct:F0}%)");
+        ImGui.SameLine(0, 16 * ImGuiHelpers.GlobalScale);
+
+        if (plugin.Configuration.TrackingEnabled)
+            ImGui.TextColored(new Vector4(0.4f, 1.0f, 0.5f, 1.0f), $"● Active ({plugin.NearbyPlayerIds.Count} nearby)");
+        else
+            ImGui.TextColored(new Vector4(1.0f, 0.45f, 0.45f, 1.0f), "❚❚ Paused");
+
+        float rightButtonsWidth = 295 * ImGuiHelpers.GlobalScale;
         ImGui.SameLine(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowWidth() - rightButtonsWidth));
 
+        if (ImGui.Button(plugin.Configuration.TrackingEnabled ? "Pause" : "Resume"))
+        {
+            plugin.Configuration.TrackingEnabled = !plugin.Configuration.TrackingEnabled;
+            plugin.Configuration.Save();
+        }
+
+        ImGui.SameLine();
         if (ImGui.Button("Refresh"))
             RefreshData(true);
 
@@ -140,22 +164,20 @@ public class MainWindow : Window, IDisposable
             plugin.ToggleConfigUi();
 
         if (!string.IsNullOrEmpty(_statusBanner))
-        {
             ImGui.TextColored(new Vector4(0.5f, 1.0f, 0.5f, 1.0f), _statusBanner);
-        }
     }
 
     private void DrawFilterBar()
     {
         float scale = ImGuiHelpers.GlobalScale;
 
-        ImGui.SetNextItemWidth(190 * scale);
-        ImGui.InputTextWithHint("##SearchName", "Search player or ID...", ref _searchQuery, 64);
+        ImGui.SetNextItemWidth(195 * scale);
+        ImGui.InputTextWithHint("##SearchName", "Search name, ID, or note...", ref _searchQuery, 64);
 
         ImGui.SameLine();
         var worlds = new List<string> { "All Worlds" };
         worlds.AddRange(_cachedLeaderboard.Select(x => x.HomeWorld).Where(w => !string.IsNullOrWhiteSpace(w)).Distinct().OrderBy(w => w));
-        ImGui.SetNextItemWidth(135 * scale);
+        ImGui.SetNextItemWidth(130 * scale);
         using (var combo = ImRaii.Combo("##WorldFilter", _selectedWorld))
         {
             if (combo.Success)
@@ -171,7 +193,7 @@ public class MainWindow : Window, IDisposable
         ImGui.SameLine();
         var jobs = new List<string> { "All Jobs" };
         jobs.AddRange(_cachedLeaderboard.Select(x => x.LastJob).Where(j => !string.IsNullOrWhiteSpace(j)).Distinct().OrderBy(j => j));
-        ImGui.SetNextItemWidth(135 * scale);
+        ImGui.SetNextItemWidth(130 * scale);
         using (var combo = ImRaii.Combo("##JobFilter", _selectedJob))
         {
             if (combo.Success)
@@ -188,18 +210,24 @@ public class MainWindow : Window, IDisposable
         ImGui.SetNextItemWidth(150 * scale);
         ImGui.InputTextWithHint("##ZoneFilter", "Filter zone...", ref _zoneFilter, 64);
 
-        ImGui.SetNextItemWidth(150 * scale);
-        ImGui.SliderInt("Min Encounters", ref _minEncounters, 1, 50);
-
         ImGui.SameLine();
-        ImGui.SetNextItemWidth(135 * scale);
+        ImGui.SetNextItemWidth(130 * scale);
         ImGui.Combo("##TimeFilter", ref _timeFilterIdx, TimeFilterLabels, TimeFilterLabels.Length);
 
-        ImGui.SameLine();
-        ImGui.Checkbox("Nearby Right Now", ref _onlyNearbyNow);
+        ImGui.SetNextItemWidth(150 * scale);
+        ImGui.SliderInt("Min Count", ref _minEncounters, 1, 50);
 
         ImGui.SameLine();
-        if (ImGui.Button("Reset Filters"))
+        ImGui.Checkbox("Nearby Now", ref _onlyNearbyNow);
+
+        ImGui.SameLine();
+        ImGui.Checkbox("★ Favorites", ref _onlyFavorites);
+
+        ImGui.SameLine();
+        ImGui.Checkbox("Has Note", ref _onlyWithNotes);
+
+        ImGui.SameLine();
+        if (ImGui.Button("Reset"))
         {
             _searchQuery = string.Empty;
             _selectedWorld = "All Worlds";
@@ -208,14 +236,17 @@ public class MainWindow : Window, IDisposable
             _minEncounters = 1;
             _timeFilterIdx = 0;
             _onlyNearbyNow = false;
+            _onlyFavorites = false;
+            _onlyWithNotes = false;
         }
     }
 
     private DateTime GetCutoffUtc() => _timeFilterIdx switch
     {
-        1 => DateTime.UtcNow.AddHours(-24),
-        2 => DateTime.UtcNow.AddDays(-7),
-        3 => DateTime.UtcNow.AddDays(-30),
+        1 => DateTime.UtcNow.AddHours(-1),
+        2 => DateTime.UtcNow.AddHours(-24),
+        3 => DateTime.UtcNow.AddDays(-7),
+        4 => DateTime.UtcNow.AddDays(-30),
         _ => DateTime.MinValue
     };
 
@@ -232,6 +263,10 @@ public class MainWindow : Window, IDisposable
                 return false;
             if (_onlyNearbyNow && !nearby.Contains(p.PlayerId))
                 return false;
+            if (_onlyFavorites && !p.IsFavorite)
+                return false;
+            if (_onlyWithNotes && string.IsNullOrWhiteSpace(p.Note))
+                return false;
             if (_selectedWorld != "All Worlds" && !string.Equals(p.HomeWorld, _selectedWorld, StringComparison.OrdinalIgnoreCase))
                 return false;
             if (_selectedJob != "All Jobs" && !string.Equals(p.LastJob, _selectedJob, StringComparison.OrdinalIgnoreCase))
@@ -240,35 +275,44 @@ public class MainWindow : Window, IDisposable
             {
                 bool matchName = p.Name.Contains(_searchQuery, StringComparison.OrdinalIgnoreCase);
                 bool matchId = p.PlayerId.ToString().Contains(_searchQuery, StringComparison.OrdinalIgnoreCase);
-                if (!matchName && !matchId)
+                bool matchNote = p.Note.Contains(_searchQuery, StringComparison.OrdinalIgnoreCase);
+                if (!matchName && !matchId && !matchNote)
                     return false;
             }
             if (!string.IsNullOrWhiteSpace(_zoneFilter))
             {
-                var zoneName = GetZoneName(p.LastTerritoryId);
-                if (!zoneName.Contains(_zoneFilter, StringComparison.OrdinalIgnoreCase))
+                if (!GetZoneName(p.LastTerritoryId).Contains(_zoneFilter, StringComparison.OrdinalIgnoreCase))
                     return false;
             }
             return true;
         }).ToList();
 
-        ImGui.TextDisabled($"Showing {filtered.Count} of {_cachedLeaderboard.Count} players (click any row for full history)");
+        ImGui.TextDisabled($"Showing {filtered.Count} of {_cachedLeaderboard.Count} players (click any row to pop open full history window)");
+
+        if (!string.IsNullOrWhiteSpace(_searchQuery) && filtered.Count > 0)
+        {
+            var topMatch = filtered[0];
+            ImGui.SameLine();
+            if (ImGui.SmallButton($"Open Full History: {topMatch.Name} ({topMatch.EncounterCount})"))
+                plugin.OpenPlayerHistory(topMatch.PlayerId, topMatch.Name, topMatch.HomeWorld);
+        }
 
         const ImGuiTableFlags flags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable
                                     | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Sortable;
 
-        using var table = ImRaii.Table("##LeaderboardTable", 7, flags, Vector2.Zero);
+        using var table = ImRaii.Table("##LeaderboardTable", 8, flags, Vector2.Zero);
         if (!table.Success)
             return;
 
         ImGui.TableSetupScrollFreeze(0, 1);
-        ImGui.TableSetupColumn("Player", ImGuiTableColumnFlags.DefaultSort, 180);
+        ImGui.TableSetupColumn("★", ImGuiTableColumnFlags.None, 28);
+        ImGui.TableSetupColumn("Player", ImGuiTableColumnFlags.DefaultSort, 185);
         ImGui.TableSetupColumn("World", ImGuiTableColumnFlags.None, 100);
-        ImGui.TableSetupColumn("Count", ImGuiTableColumnFlags.PreferSortDescending, 65);
+        ImGui.TableSetupColumn("Count", ImGuiTableColumnFlags.PreferSortDescending, 60);
+        ImGui.TableSetupColumn("Zones", ImGuiTableColumnFlags.PreferSortDescending, 55);
         ImGui.TableSetupColumn("Last Job", ImGuiTableColumnFlags.None, 110);
-        ImGui.TableSetupColumn("Last Zone", ImGuiTableColumnFlags.None, 160);
-        ImGui.TableSetupColumn("Avg Dist", ImGuiTableColumnFlags.None, 70);
-        ImGui.TableSetupColumn("Last Seen", ImGuiTableColumnFlags.PreferSortDescending, 130);
+        ImGui.TableSetupColumn("Last Zone", ImGuiTableColumnFlags.None, 175);
+        ImGui.TableSetupColumn("Last Seen", ImGuiTableColumnFlags.PreferSortDescending, 100);
         ImGui.TableHeadersRow();
 
         var sortSpecs = ImGui.TableGetSortSpecs();
@@ -278,13 +322,14 @@ public class MainWindow : Window, IDisposable
             bool asc = spec.SortDirection == ImGuiSortDirection.Ascending;
             filtered = spec.ColumnIndex switch
             {
-                0 => asc ? filtered.OrderBy(x => x.Name).ToList() : filtered.OrderByDescending(x => x.Name).ToList(),
-                1 => asc ? filtered.OrderBy(x => x.HomeWorld).ToList() : filtered.OrderByDescending(x => x.HomeWorld).ToList(),
-                2 => asc ? filtered.OrderBy(x => x.EncounterCount).ToList() : filtered.OrderByDescending(x => x.EncounterCount).ToList(),
-                3 => asc ? filtered.OrderBy(x => x.LastJob).ToList() : filtered.OrderByDescending(x => x.LastJob).ToList(),
-                4 => asc ? filtered.OrderBy(x => GetZoneName(x.LastTerritoryId)).ToList() : filtered.OrderByDescending(x => GetZoneName(x.LastTerritoryId)).ToList(),
-                5 => asc ? filtered.OrderBy(x => x.AvgDistance).ToList() : filtered.OrderByDescending(x => x.AvgDistance).ToList(),
-                6 => asc ? filtered.OrderBy(x => x.LastSeenUtc).ToList() : filtered.OrderByDescending(x => x.LastSeenUtc).ToList(),
+                0 => asc ? filtered.OrderBy(x => x.IsFavorite).ToList() : filtered.OrderByDescending(x => x.IsFavorite).ToList(),
+                1 => asc ? filtered.OrderBy(x => x.Name).ToList() : filtered.OrderByDescending(x => x.Name).ToList(),
+                2 => asc ? filtered.OrderBy(x => x.HomeWorld).ToList() : filtered.OrderByDescending(x => x.HomeWorld).ToList(),
+                3 => asc ? filtered.OrderBy(x => x.EncounterCount).ToList() : filtered.OrderByDescending(x => x.EncounterCount).ToList(),
+                4 => asc ? filtered.OrderBy(x => x.UniqueZonesCount).ToList() : filtered.OrderByDescending(x => x.UniqueZonesCount).ToList(),
+                5 => asc ? filtered.OrderBy(x => x.LastJob).ToList() : filtered.OrderByDescending(x => x.LastJob).ToList(),
+                6 => asc ? filtered.OrderBy(x => GetZoneName(x.LastTerritoryId)).ToList() : filtered.OrderByDescending(x => GetZoneName(x.LastTerritoryId)).ToList(),
+                7 => asc ? filtered.OrderBy(x => x.LastSeenUtc).ToList() : filtered.OrderByDescending(x => x.LastSeenUtc).ToList(),
                 _ => filtered
             };
         }
@@ -295,19 +340,55 @@ public class MainWindow : Window, IDisposable
             bool isNearby = nearby.Contains(row.PlayerId);
 
             ImGui.TableNextColumn();
+            if (row.IsFavorite)
+                ImGui.TextColored(new Vector4(1.0f, 0.85f, 0.2f, 1.0f), "★");
+            else
+                ImGui.TextDisabled("☆");
+
+            ImGui.TableNextColumn();
             if (isNearby)
                 ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.4f, 1.0f, 0.5f, 1.0f));
 
-            string label = isNearby ? $"● {row.Name}##{row.PlayerId}" : $"{row.Name}##{row.PlayerId}";
+            string noteBadge = string.IsNullOrWhiteSpace(row.Note) ? string.Empty : " [Note]";
+            string label = isNearby
+                ? $"● {row.Name}{noteBadge}##{row.PlayerId}_{row.Name}"
+                : $"{row.Name}{noteBadge}##{row.PlayerId}_{row.Name}";
+
             if (ImGui.Selectable(label, false, ImGuiSelectableFlags.SpanAllColumns))
-            {
-                _inspectedPlayer = row;
-                _inspectedHistory = Plugin.Database.GetPlayerHistory(row.PlayerId, row.Name, row.HomeWorld);
-                ImGui.OpenPopup("PlayerHistoryPopup");
-            }
+                plugin.OpenPlayerHistory(row.PlayerId, row.Name, row.HomeWorld);
 
             if (isNearby)
                 ImGui.PopStyleColor();
+
+            using (var ctx = ImRaii.ContextPopupItem($"ctx_{row.PlayerId}_{row.Name}"))
+            {
+                if (ctx.Success)
+                {
+                    if (ImGui.MenuItem("Open Full History Window"))
+                        plugin.OpenPlayerHistory(row.PlayerId, row.Name, row.HomeWorld);
+
+                    if (ImGui.MenuItem(row.IsFavorite ? "Remove Star (☆)" : "Star Player (★)"))
+                    {
+                        Plugin.Database.SetPlayerMeta(row.PlayerId, row.Name, row.HomeWorld, !row.IsFavorite, row.Note);
+                        RefreshData(true);
+                    }
+                    if (ImGui.MenuItem("Copy Name@World"))
+                    {
+                        ImGui.SetClipboardText($"{row.Name}@{row.HomeWorld}");
+                        _statusBanner = $"Copied {row.Name}@{row.HomeWorld}";
+                    }
+                    if (ImGui.MenuItem($"Filter by World: {row.HomeWorld}"))
+                        _selectedWorld = row.HomeWorld;
+                    if (ImGui.MenuItem($"Filter by Zone: {GetZoneName(row.LastTerritoryId)}"))
+                        _zoneFilter = GetZoneName(row.LastTerritoryId);
+                    ImGui.Separator();
+                    if (ImGui.MenuItem("Delete Player Records"))
+                    {
+                        Plugin.Database.DeletePlayerHistory(row.PlayerId, row.Name, row.HomeWorld);
+                        RefreshData(true);
+                    }
+                }
+            }
 
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(row.HomeWorld);
@@ -316,18 +397,23 @@ public class MainWindow : Window, IDisposable
             ImGui.TextUnformatted(row.EncounterCount.ToString());
 
             ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.UniqueZonesCount.ToString());
+
+            ImGui.TableNextColumn();
             ImGui.TextUnformatted(row.LastJob);
 
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(GetZoneName(row.LastTerritoryId));
 
             ImGui.TableNextColumn();
-            ImGui.TextUnformatted($"{row.AvgDistance:F1}m");
-
-            ImGui.TableNextColumn();
             ImGui.TextUnformatted(FormatRelativeTime(row.LastSeenUtc));
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"First seen: {row.FirstSeenUtc.ToLocalTime():yyyy-MM-dd HH:mm}\nLast seen: {row.LastSeenUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}\nID: {row.PlayerId}");
+            {
+                var tip = $"First seen: {row.FirstSeenUtc.ToLocalTime():yyyy-MM-dd HH:mm}\nLast seen: {row.LastSeenUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}\nID: {row.PlayerId}";
+                if (!string.IsNullOrWhiteSpace(row.Note))
+                    tip += $"\nNote: {row.Note}";
+                ImGui.SetTooltip(tip);
+            }
         }
     }
 
@@ -349,17 +435,19 @@ public class MainWindow : Window, IDisposable
             return true;
         }).ToList();
 
+        ImGui.TextDisabled($"Showing {filtered.Count} recent encounters (click any row to inspect full player history)");
+
         const ImGuiTableFlags flags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY;
         using var table = ImRaii.Table("##RecentFeedTable", 6, flags, Vector2.Zero);
         if (!table.Success)
             return;
 
         ImGui.TableSetupScrollFreeze(0, 1);
-        ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.None, 140);
-        ImGui.TableSetupColumn("Player", ImGuiTableColumnFlags.None, 170);
+        ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.None, 135);
+        ImGui.TableSetupColumn("Player", ImGuiTableColumnFlags.None, 175);
         ImGui.TableSetupColumn("World", ImGuiTableColumnFlags.None, 100);
         ImGui.TableSetupColumn("Job", ImGuiTableColumnFlags.None, 110);
-        ImGui.TableSetupColumn("Zone", ImGuiTableColumnFlags.None, 170);
+        ImGui.TableSetupColumn("Zone", ImGuiTableColumnFlags.None, 180);
         ImGui.TableSetupColumn("Distance", ImGuiTableColumnFlags.None, 70);
         ImGui.TableHeadersRow();
 
@@ -370,7 +458,8 @@ public class MainWindow : Window, IDisposable
             ImGui.TextUnformatted(item.TimestampUtc.ToLocalTime().ToString("MM-dd HH:mm:ss"));
 
             ImGui.TableNextColumn();
-            ImGui.TextUnformatted(item.Name);
+            if (ImGui.Selectable($"{item.Name}##feed_{item.Id}", false, ImGuiSelectableFlags.SpanAllColumns))
+                plugin.OpenPlayerHistory(item.PlayerId, item.Name, item.HomeWorld);
 
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(item.HomeWorld);
@@ -386,47 +475,78 @@ public class MainWindow : Window, IDisposable
         }
     }
 
-    private void DrawInspectorPopup()
+    private void DrawAnalyticsTab()
     {
-        bool open = true;
-        ImGui.SetNextWindowSize(new Vector2(620, 380) * ImGuiHelpers.GlobalScale, ImGuiCond.FirstUseEver);
-        using var popup = ImRaii.PopupModal("PlayerHistoryPopup", ref open);
-        if (!popup.Success || _inspectedPlayer == null)
+        using var child = ImRaii.Child("##AnalyticsScroll", Vector2.Zero, false);
+        if (!child.Success)
             return;
 
-        var p = _inspectedPlayer;
-        ImGui.TextColored(new Vector4(0.45f, 0.85f, 1.0f, 1.0f), $"{p.Name}@{p.HomeWorld}");
-        ImGui.SameLine();
-        ImGui.TextDisabled($"(ID: {p.PlayerId})");
-        ImGui.Text($"Total Encounters: {p.EncounterCount} | First Seen: {p.FirstSeenUtc.ToLocalTime():g} | Last Seen: {p.LastSeenUtc.ToLocalTime():g}");
+        float scale = ImGuiHelpers.GlobalScale;
+        float halfWidth = (ImGui.GetContentRegionAvail().X - 12 * scale) * 0.5f;
+        float cardHeight = 230 * scale;
 
-        ImGui.SameLine(ImGui.GetWindowWidth() - 90 * ImGuiHelpers.GlobalScale);
-        if (ImGui.Button("Close"))
-            ImGui.CloseCurrentPopup();
-
-        ImGui.Separator();
-
-        using var table = ImRaii.Table("##InspectorHistoryTable", 4, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY, Vector2.Zero);
-        if (table.Success)
+        using (var left = ImRaii.Child("##AnalyticsZones", new Vector2(halfWidth, cardHeight), true))
         {
-            ImGui.TableSetupScrollFreeze(0, 1);
-            ImGui.TableSetupColumn("Timestamp", ImGuiTableColumnFlags.None, 150);
-            ImGui.TableSetupColumn("Zone", ImGuiTableColumnFlags.None, 200);
-            ImGui.TableSetupColumn("Job", ImGuiTableColumnFlags.None, 120);
-            ImGui.TableSetupColumn("Distance", ImGuiTableColumnFlags.None, 80);
-            ImGui.TableHeadersRow();
-
-            foreach (var h in _inspectedHistory)
+            if (left.Success)
             {
-                ImGui.TableNextRow();
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(h.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(GetZoneName(h.TerritoryId));
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(h.ClassJob);
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted($"{h.Distance:F1}m");
+                ImGui.TextColored(new Vector4(0.45f, 0.85f, 1.0f, 1.0f), "Top 10 Zones");
+                ImGui.Separator();
+                int maxZone = _analytics.TopZones.Count > 0 ? _analytics.TopZones[0].Count : 1;
+                foreach (var z in _analytics.TopZones)
+                {
+                    float frac = (float)z.Count / Math.Max(1, maxZone);
+                    ImGui.ProgressBar(frac, new Vector2(-1, 0), $"{GetZoneName(z.NumericKey)} ({z.Count})");
+                }
+            }
+        }
+
+        ImGui.SameLine();
+
+        using (var right = ImRaii.Child("##AnalyticsWorlds", new Vector2(halfWidth, cardHeight), true))
+        {
+            if (right.Success)
+            {
+                ImGui.TextColored(new Vector4(0.55f, 1.0f, 0.65f, 1.0f), "Top 10 Home Worlds");
+                ImGui.Separator();
+                int maxWorld = _analytics.TopWorlds.Count > 0 ? _analytics.TopWorlds[0].Count : 1;
+                foreach (var w in _analytics.TopWorlds)
+                {
+                    float frac = (float)w.Count / Math.Max(1, maxWorld);
+                    ImGui.ProgressBar(frac, new Vector2(-1, 0), $"{w.Key} ({w.Count})");
+                }
+            }
+        }
+
+        using (var bottomLeft = ImRaii.Child("##AnalyticsJobs", new Vector2(halfWidth, cardHeight), true))
+        {
+            if (bottomLeft.Success)
+            {
+                ImGui.TextColored(new Vector4(1.0f, 0.85f, 0.45f, 1.0f), "Top 10 Classes / Jobs");
+                ImGui.Separator();
+                int maxJob = _analytics.TopJobs.Count > 0 ? _analytics.TopJobs[0].Count : 1;
+                foreach (var j in _analytics.TopJobs)
+                {
+                    float frac = (float)j.Count / Math.Max(1, maxJob);
+                    ImGui.ProgressBar(frac, new Vector2(-1, 0), $"{j.Key} ({j.Count})");
+                }
+            }
+        }
+
+        ImGui.SameLine();
+
+        using (var bottomRight = ImRaii.Child("##AnalyticsHours", new Vector2(halfWidth, cardHeight), true))
+        {
+            if (bottomRight.Success)
+            {
+                ImGui.TextColored(new Vector4(0.85f, 0.65f, 1.0f, 1.0f), "Activity by Hour of Day (Local Time)");
+                ImGui.Separator();
+                int maxHour = Math.Max(1, _analytics.HourlyBuckets.Max());
+                for (int h = 0; h < 24; h++)
+                {
+                    int cnt = _analytics.HourlyBuckets[h];
+                    float frac = (float)cnt / maxHour;
+                    ImGui.ProgressBar(frac, new Vector2(-1, 14 * scale), $"{h:00}:00 — {cnt}");
+                }
             }
         }
     }
@@ -437,10 +557,11 @@ public class MainWindow : Window, IDisposable
         {
             var path = Path.Combine(Plugin.PluginInterface.ConfigDirectory.FullName, $"bodycount_export_{DateTime.Now:yyyyMMdd_HHmmss}.csv");
             var sb = new StringBuilder();
-            sb.AppendLine("PlayerId,Name,HomeWorld,EncounterCount,LastJob,LastZone,AvgDistance,FirstSeenUtc,LastSeenUtc");
+            sb.AppendLine("PlayerId,Name,HomeWorld,EncounterCount,UniqueZones,LastJob,LastZone,IsFavorite,Note,FirstSeenUtc,LastSeenUtc");
             foreach (var r in _cachedLeaderboard)
             {
-                sb.AppendLine($"{r.PlayerId},\"{r.Name}\",\"{r.HomeWorld}\",{r.EncounterCount},\"{r.LastJob}\",\"{GetZoneName(r.LastTerritoryId)}\",{r.AvgDistance:F2},{r.FirstSeenUtc:O},{r.LastSeenUtc:O}");
+                string safeNote = r.Note.Replace("\"", "\"\"");
+                sb.AppendLine($"{r.PlayerId},\"{r.Name}\",\"{r.HomeWorld}\",{r.EncounterCount},{r.UniqueZonesCount},\"{r.LastJob}\",\"{GetZoneName(r.LastTerritoryId)}\",{r.IsFavorite},\"{safeNote}\",{r.FirstSeenUtc:O},{r.LastSeenUtc:O}");
             }
             File.WriteAllText(path, sb.ToString());
             _statusBanner = $"Exported {_cachedLeaderboard.Count} players to {Path.GetFileName(path)}";
