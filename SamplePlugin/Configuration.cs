@@ -11,7 +11,8 @@ public class Configuration : IPluginConfiguration
     public bool IsConfigWindowMovable { get; set; } = true;
     public bool SomePropertyToBeSavedAndWithADefault { get; set; } = true;
     public int CooldownPlayerCheckMs { get; set; } = 1000;
-    public int DistancePlayerCheck { get; set; } = 40;
+    public int MaxDistance { get; set; } = 40;
+    public int EncounterCooldownMs { get; set; } = 30000;
 
 
     // The below exists just to make saving less cumbersome

@@ -17,7 +17,7 @@ public class ConfigWindow : Window, IDisposable
         Flags = ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar |
                 ImGuiWindowFlags.NoScrollWithMouse;
 
-        Size = new Vector2(232, 90);
+        Size = new Vector2(450, 450);
         SizeCondition = ImGuiCond.Always;
 
         configuration = plugin.Configuration;
@@ -61,10 +61,16 @@ public class ConfigWindow : Window, IDisposable
             configuration.CooldownPlayerCheckMs = cooldownPlayerCheck;
             configuration.Save();
         }
-        var distancePlayerCheck = configuration.DistancePlayerCheck;
+        var distancePlayerCheck = configuration.MaxDistance;
         if(ImGui.DragInt("Distance Player Check (units)", ref distancePlayerCheck))
         {
-            configuration.DistancePlayerCheck = distancePlayerCheck;
+            configuration.MaxDistance = distancePlayerCheck;
+            configuration.Save();
+        }
+        var EncounterCooldown = configuration.EncounterCooldownMs;
+        if (ImGui.DragInt("Encounter Cooldown (ms)", ref EncounterCooldown))
+        {
+            configuration.EncounterCooldownMs = EncounterCooldown;
             configuration.Save();
         }
     }

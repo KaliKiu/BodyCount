@@ -1,14 +1,18 @@
+using BodyCount.Windows;
+using Dalamud.Game.ClientState.Objects.SubKinds;
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Game.Command;
+using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
 using Dalamud.Plugin;
-using System.IO;
-using Dalamud.Interface.Windowing;
 using Dalamud.Plugin.Services;
-using BodyCount.Windows;
-using System;
+using Lumina.Excel.Sheets;
 using Serilog;
+using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Numerics;
-using Dalamud.Game.ClientState.Objects.SubKinds;
+using static FFXIVClientStructs.FFXIV.Client.Game.FashionCheckManager.Delegates;
 
 namespace BodyCount;
 
@@ -24,6 +28,15 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IFramework Framework { get; private set; } = null!;
     [PluginService] internal static IObjectTable ObjectTable { get; private set; } = null!;
 
+
+
+    internal static EncounterDatabase Database { get; private set; } = null!;
+    private readonly HashSet<ulong> _currentlyNearbyIds = new();
+
+    public HashSet<ulong> NearbyPlayerIds { get; } = new();
+
+    private readonly Dictionary<ulong, PlayerTrackState> _playerStates = new();
+
     private const string CommandName = "/pmycommand";
 
     public Configuration Configuration { get; init; }
@@ -34,6 +47,11 @@ public sealed class Plugin : IDalamudPlugin
 
     private DateTime _lastTick = DateTime.MinValue;
 
+    
+
+    private static readonly TimeSpan ZoneSwitchCooldown = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan SameZoneCooldown = TimeSpan.FromHours(1);
+
     public Plugin()
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
@@ -41,9 +59,10 @@ public sealed class Plugin : IDalamudPlugin
        
 
         ConfigWindow = new ConfigWindow(this);
-
+        MainWindow = new MainWindow(this);
 
         WindowSystem.AddWindow(ConfigWindow);
+        WindowSystem.AddWindow(MainWindow);
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
@@ -65,6 +84,8 @@ public sealed class Plugin : IDalamudPlugin
         // Example Output: 00:57:54.959 | INF | [SamplePlugin] ===A cool log message from Sample Plugin===
         Log.Information($"===A cool log message from {PluginInterface.Manifest.Name}===");
 
+        Database = new EncounterDatabase();
+
         Framework.Update += OnUpdate;
 
     }
@@ -82,27 +103,140 @@ public sealed class Plugin : IDalamudPlugin
 
     public void CheckForPlayers()
     {
-        
-        var mypos = Plugin.ObjectTable.LocalPlayer.Position;
+        var localPlayer = Plugin.ObjectTable.LocalPlayer;
+        if (localPlayer == null)
+            return;
+
+        var myPos = localPlayer.Position;
+        var now = DateTime.UtcNow;
         var territoryId = Plugin.ClientState.TerritoryType;
 
-        if (Plugin.ObjectTable.LocalPlayer == null) return;
-        Log.Information($"Checking for players around me at {mypos} with a cooldown of {Configuration.CooldownPlayerCheckMs}ms");
+        var inRangeThisTick = new HashSet<ulong>();
+        var newEncounters = new List<PlayerEncounter>();
+        int visibleCount = 0;
 
         foreach (var obj in Plugin.ObjectTable)
         {
-            if (obj is IPlayerCharacter pc && pc.GameObjectId != Plugin.ObjectTable.LocalPlayer?.GameObjectId)
+            var encounter = FetchPlayer(obj, myPos, territoryId, localPlayer.EntityId);
+            if (encounter == null)
+                continue;
+
+            visibleCount++;
+            var e = encounter.Value;
+            var who = $"{e.Name}@{e.HomeWorld}".PadRight(32);
+
+            if (e.Distance > Configuration.MaxDistance)
             {
-                var distance = Vector3.Distance(mypos, pc.Position);
-                PlayerEncounter encounter = new PlayerEncounter(pc.Name.TextValue, distance, territoryId);
-                Log.Information($"Found player {encounter.Name} : distance {encounter.Distance}, territory {encounter.TerritoryId}, timestamp {encounter.TimestampUtc}\n");
-                
+                Log.Debug($"[{e.PlayerId}] {who} | {e.Distance,5:F1}m | SKIP    | Out of range (> {Configuration.MaxDistance:F0}m)");
+                continue;
+            }
+
+            inRangeThisTick.Add(e.PlayerId);
+
+            if (CheckValidity(e))
+                newEncounters.Add(e);
+
+            NearbyPlayerIds.Clear();
+            NearbyPlayerIds.UnionWith(inRangeThisTick);
+        }
+
+        int departedCount = 0;
+        foreach (var (playerId, state) in _playerStates)
+        {
+            if (!inRangeThisTick.Contains(playerId) && state.WasPresentLastTick)
+            {
+                state.WasPresentLastTick = false;
+                state.LeftAtUtc = now;
+                departedCount++;
+                Log.Debug($"[{playerId}] {"(Departed)".PadRight(32)} |   ---  | LEFT    | Left range or switched zone");
             }
         }
+
+        if (newEncounters.Count > 0)
+            Database.InsertEncounters(newEncounters);
+
+        Log.Information($"=== TICK [Zone {territoryId}] Visible: {visibleCount} | InRange: {inRangeThisTick.Count} | Left: {departedCount} | Logged: {newEncounters.Count} ===");
+    }
+
+    private PlayerEncounter? FetchPlayer(IGameObject obj, Vector3 myPos, uint territoryId, uint localEntityId)
+    {
+        if (obj is not IPlayerCharacter pc || pc.EntityId == localEntityId)
+            return null;
+
+        return new PlayerEncounter(
+            PlayerId: pc.GameObjectId != 0 ? pc.GameObjectId : pc.EntityId,
+            Name: pc.Name.TextValue,
+            HomeWorld: pc.HomeWorld.ValueNullable?.Name.ExtractText() ?? "Unknown",
+            Position: pc.Position,
+            Distance: Vector3.Distance(myPos, pc.Position),
+            ClassJob: pc.ClassJob.ValueNullable?.Name.ExtractText() ?? "Unknown",
+            TerritoryId: territoryId,
+            TimestampUtc: DateTime.UtcNow
+        );
+    }
+
+    private bool CheckValidity(PlayerEncounter encounter)
+    {
+        var now = encounter.TimestampUtc;
+        var who = $"{encounter.Name}@{encounter.HomeWorld}".PadRight(32);
+        var prefix = $"[{encounter.PlayerId}] {who} | {encounter.Distance,5:F1}m";
+
+        if (!_playerStates.TryGetValue(encounter.PlayerId, out var state))
+        {
+            var lastTs = Database.LastEncounterTimestamp(encounter.PlayerId);
+            if (lastTs == null)
+            {
+                _playerStates[encounter.PlayerId] = new PlayerTrackState
+                {
+                    LastLoggedUtc = now,
+                    WasPresentLastTick = true
+                };
+                Log.Information($"{prefix} | VALID   | New encounter ({encounter.ClassJob})");
+                return true;
+            }
+
+            state = new PlayerTrackState
+            {
+                LastLoggedUtc = lastTs.Value,
+                LeftAtUtc = lastTs.Value
+            };
+            _playerStates[encounter.PlayerId] = state;
+        }
+
+        var sinceLastLog = now - state.LastLoggedUtc;
+        var awayDuration = state.LeftAtUtc.HasValue ? now - state.LeftAtUtc.Value : TimeSpan.Zero;
+        bool wasGone = !state.WasPresentLastTick;
+
+        bool separated10Min = wasGone
+                              && state.LeftAtUtc.HasValue
+                              && awayDuration >= ZoneSwitchCooldown
+                              && sinceLastLog >= ZoneSwitchCooldown;
+
+        bool passed1Hour = sinceLastLog >= SameZoneCooldown;
+
+        state.WasPresentLastTick = true;
+        state.LeftAtUtc = null;
+
+        if (separated10Min || passed1Hour)
+        {
+            state.LastLoggedUtc = now;
+            string reason = separated10Min ? $"Returned after {awayDuration.TotalMinutes:F0}m" : "1h cooldown passed";
+            Log.Information($"{prefix} | VALID   | {reason} ({encounter.ClassJob})");
+            return true;
+        }
+
+        var remaining = (SameZoneCooldown - sinceLastLog).TotalMinutes;
+        string skipReason = wasGone
+            ? $"Short return ({awayDuration.TotalMinutes:F1}m < 10m), {remaining:F0}m left"
+            : $"On cooldown ({remaining:F0}m left)";
+
+        Log.Debug($"{prefix} | INVALID | {skipReason}");
+        return false;
     }
     public void Dispose()
     {
         // Unregister all actions to not leak anything during disposal of plugin
+        Database?.Dispose();
         PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
         PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;
@@ -111,8 +245,10 @@ public sealed class Plugin : IDalamudPlugin
         WindowSystem.RemoveAllWindows();
 
         ConfigWindow.Dispose();
+        MainWindow.Dispose();
 
         CommandManager.RemoveHandler(CommandName);
+
     }
 
     private void OnCommand(string command, string args)
