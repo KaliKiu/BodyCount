@@ -11,7 +11,7 @@ public class Configuration : IPluginConfiguration
     // Scanner & Cooldowns
     public bool TrackingEnabled { get; set; } = true;
     public bool KeepPartyDurationActive { get; set; } = true;
-    public int CooldownPlayerCheckMs { get; set; } = 1000;
+    public int CooldownPlayerCheckMs { get; set; } = 5000;
     public int MaxDistance { get; set; } = 40;
     public int ZoneSwitchCooldownMinutes { get; set; } = 10;
     public int SameZoneCooldownMinutes { get; set; } = 60;

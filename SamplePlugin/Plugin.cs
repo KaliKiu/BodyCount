@@ -351,10 +351,11 @@ public sealed class Plugin : IDalamudPlugin
 
     public void OnUpdate(IFramework framework)
     {
+        
         if (!Configuration.TrackingEnabled)
             return;
 
-        if ((DateTime.UtcNow - _lastTick).TotalMilliseconds < Configuration.CooldownPlayerCheckMs)
+        if ((DateTime.UtcNow - _lastTick).TotalMilliseconds < 2500)
             return;
 
         _lastTick = DateTime.UtcNow;
@@ -389,7 +390,7 @@ public sealed class Plugin : IDalamudPlugin
             bool keepByParty = Configuration.KeepPartyDurationActive && e.IsPartyMember;
             if (e.Distance > Configuration.MaxDistance && !keepByParty)
             {
-                Log.Debug($"[{e.PlayerId}] {who} | {e.Distance,5:F1}m | SKIP    | Out of range (> {Configuration.MaxDistance:F0}m)");
+                //Log.Debug($"[{e.PlayerId}] {who} | {e.Distance,5:F1}m | SKIP    | Out of range (> {Configuration.MaxDistance:F0}m)");
                 continue;
             }
 
@@ -423,7 +424,7 @@ public sealed class Plugin : IDalamudPlugin
                 if (state.ActiveDbRowId > 0)
                     durationUpdates.Add((state.ActiveDbRowId, state.BaseDurationSec));
 
-                Log.Debug($"[{key}] {"(Departed)".PadRight(32)} |   ---  | LEFT    | Session duration: {PlayerHistoryWindow.FormatDuration(state.BaseDurationSec)}");
+                //Log.Debug($"[{key}] {"(Departed)".PadRight(32)} |   ---  | LEFT    | Session duration: {PlayerHistoryWindow.FormatDuration(state.BaseDurationSec)}");
             }
         }
 
@@ -556,7 +557,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var remaining = sameZoneCooldown - awayDuration;
-        Log.Debug($"{prefix} | RESUME  | Resumed session ({FormatShortSpan(remaining)} left before new log)");
+        //Log.Debug($"{prefix} | RESUME  | Resumed session ({FormatShortSpan(remaining)} left before new log)");
         return false;
     }
 

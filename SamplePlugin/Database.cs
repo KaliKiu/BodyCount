@@ -606,35 +606,46 @@ public sealed class EncounterDatabase : IDisposable
     public List<EncounterFeedRow> GetCoLocatedEncounters(uint territoryId, DateTime centerUtc, int windowMinutes, string excludeName, string excludeWorld)
     {
         var list = new List<EncounterFeedRow>();
+        var utcCeneter = centerUtc.Kind == DateTimeKind.Utc ? centerUtc : centerUtc.ToUniversalTime();
         long centerUnix = new DateTimeOffset(centerUtc, TimeSpan.Zero).ToUnixTimeSeconds();
         long halfWindowSec = Math.Max(30, windowMinutes * 60L);
 
-        lock (_dbLock)
+        try
         {
-            using var conn = new SqliteConnection(_connectionString);
-            conn.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
+
+
+            lock (_dbLock)
+            {
+                using var conn = new SqliteConnection(_connectionString);
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
                 SELECT id, player_id, player_name, home_world, current_world, fc_tag,
                        class_job, online_status, is_party_member, is_in_combat,
                        distance, pos_x, pos_y, pos_z, territory_id, duration_sec, timestamp_utc
                 FROM encounters
                 WHERE territory_id = $tid
-                  AND timestamp_utc BETWEEN $minTs AND$maxTs
+                  AND timestamp_utc BETWEEN $minTs AND $maxTs
                   AND NOT (LOWER(TRIM(player_name)) = LOWER(TRIM($exName)) AND LOWER(TRIM(home_world)) = LOWER(TRIM($exWorld)))
                 ORDER BY ABS(timestamp_utc - $centerTs) ASC, id DESC
                 LIMIT 250;
                 """;
-            cmd.Parameters.AddWithValue("$tid", territoryId);
-            cmd.Parameters.AddWithValue("$minTs", centerUnix - halfWindowSec);
-            cmd.Parameters.AddWithValue("$maxTs", centerUnix + halfWindowSec);
-            cmd.Parameters.AddWithValue("$centerTs", centerUnix);
-            cmd.Parameters.AddWithValue("$exName", excludeName);
-            cmd.Parameters.AddWithValue("$exWorld", excludeWorld);
+                cmd.Parameters.AddWithValue("$tid", territoryId);
+                cmd.Parameters.AddWithValue("$minTs", centerUnix - halfWindowSec);
+                cmd.Parameters.AddWithValue("$maxTs", centerUnix + halfWindowSec);
+                cmd.Parameters.AddWithValue("$centerTs", centerUnix);
+                cmd.Parameters.AddWithValue("$exName", excludeName);
+                cmd.Parameters.AddWithValue("$exWorld", excludeWorld);
 
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-                list.Add(ReadFeedRow(reader));
+
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                    list.Add(ReadFeedRow(reader));
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Error(ex, "Error fetching co-located encounters");
         }
         return list;
     }
